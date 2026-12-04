@@ -18,9 +18,11 @@ MCP tool exposed by a shared AgentCore Gateway.
 - Accepts new text messages from one configured Telegram user (myself lol).
 - Runs the assistant as a containerized Bedrock AgentCore runtime.
 - Uses a configurable Amazon Bedrock model through Strands Agents.
-- Loads short-term memory (in the form of recent conversation turns) as context
-  for each user request for best-effort statefulness.
-- Stores each successful conversation turn in AgentCore Memory.
+- Loads conversation history covering the previous 10 user messages and their
+  following assistant replies as context for each request. The limit counts user
+  messages, independently of how many memory events store the conversation.
+- Stores user messages in AgentCore Memory before generation, then stores the
+  actual assistant text after confirmed Telegram delivery.
 - Lets the agent semantically retrieve personal facts and preferences from
   sender-scoped long-term memory.
 - Connects the router agent to a shared AgentCore Gateway using an IAM-signed
@@ -51,7 +53,7 @@ flowchart TB
     webhook -->|Validated and deduplicated job| queue
     queue -->|FIFO message| invoker
     invoker -->|Agent input| router
-    router -->|Store completed turns| memory
+    router -->|Store user input and delivered replies| memory
     router <-->|Scoped MCP tool discovery and calls| gateway
     gateway -->|Invoke Lambda target| tools
     tools -->|sendMessage request| telegram

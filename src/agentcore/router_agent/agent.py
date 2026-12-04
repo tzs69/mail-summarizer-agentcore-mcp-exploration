@@ -14,6 +14,7 @@ from schemas import TelegramMessageAgentInput, TelegramMessageAgentResponse
 from agentcore_memory import MemoryManagementService
 from memory_tools import create_long_term_memory_tool
 from system_prompt import SYSTEM_PROMPT
+from message_delivery_fallback import ensure_telegram_delivery
 
 logging.basicConfig(level=logging.INFO, force=True)
 logger = logging.getLogger(__name__)
@@ -85,6 +86,7 @@ def invoke(payload):
             max_turns=MAX_SHORT_TERM_MEMORY_TURNS
         )
         logger.info(f"Loaded {len(short_term_messages)} short-term memory messages")
+        history_length = len(short_term_messages)
 
         long_term_memory_tool = create_long_term_memory_tool(
             memory=memory,
@@ -105,6 +107,13 @@ def invoke(payload):
                 ]
             )
             response: AgentResult = request_agent(user_message.text)
+            delivered_text = ensure_telegram_delivery(
+                response_message=response.message,
+                current_messages=request_agent.messages[history_length:],
+                mcp_client=mcp_client,
+                sender_id=user_message.sender_id,
+            )
+            logger.info("Telegram delivery confirmed for current request")
 
     except Exception as e:
         return _raise_error_message_generic(
@@ -123,7 +132,7 @@ def invoke(payload):
     if error_response and isinstance(error_response, TelegramMessageAgentResponse):
         return error_response.model_dump()
 
-    agent_message_content = agent_message_content_wrapper[0].get("text", "")
+    agent_message_content = delivered_text
     error_response = _agent_response_fails_validation(agent_message_content)
     if error_response and isinstance(error_response, TelegramMessageAgentResponse):
         return error_response.model_dump()

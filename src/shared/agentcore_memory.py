@@ -1,7 +1,6 @@
 import logging
 from typing import Any, Dict, List
 from bedrock_agentcore.memory import MemoryClient
-from schemas import TelegramMessageAgentInput, TelegramMessageAgentResponse
 
 
 class MemoryManagementService:
@@ -89,119 +88,123 @@ class MemoryManagementService:
         return "\n".join(relevant_memories_ranked)
 
 
-    def fetch_short_term_memories(self, sender_id: str, max_turns: int) -> List[Dict[str, Any]]:
+    def fetch_conversation_history(self, sender_id: str, max_user_messages: int) -> List[Dict[str, Any]]:
         """
-        Sample ``get_last_k_turns`` response object:
-        [
-            [
-                {
-                    "content": {"text": "question 1 bla bla..."},
-                    "role": "USER"
-                },
-                {
-                    "content": {"text": "answer 1 bla bla..."},
-                    "role": "ASSISTANT"
-                }
-            ],
-            [
-                {
-                    "content": {"text": "question 2 bla bla..."},
-                    "role": "USER"
-                },
-                {
-                    "content": {"text": "answer 2 bla bla..."},
-                    "role": "ASSISTANT"
-                }
-            ]
-        ]
+        Load recent user messages and their following replies for Strands.
+        User and assistant messages may be stored in separate events. Older
+        paired events are also supported, preserving their payload order.
 
-        Each outer-list item represents one conversation turn. A turn begins
-        with a user message and may contain one or more assistant messages.
+        Args:
+            sender_id: Telegram sender/chat ID used as the memory actor.
+            max_user_messages: Maximum number of previous user messages to load.
+                Include the assistant replies that follow those messages. This
+                limits user messages, not stored events or total message count.
 
-        Returns messages in the shape expected by Strands, ordered from oldest
-        to newest:
-        [
-            {
-                "role": "user",
-                "content": [{"text": "question 1 bla bla..."}]
-            },
-            {
-                "role": "assistant",
-                "content": [{"text": "answer 1 bla bla..."}]
-            }
-        ]
+        Returns:
+            Strands messages with role and content fields, oldest first.
+            Returns an empty list when no history exists or retrieval fails.
         """
-
         if not isinstance(sender_id, str) or len(sender_id) <= 0:
-            self.logger.warning("Invalid sender_id (must be a non-empty string), short-term memory fetch aborted")
+            self.logger.warning("Invalid sender_id (must be a non-empty string), conversation history fetch aborted")
             return []
-        if not isinstance(max_turns, int) or max_turns <= 0:
-            self.logger.warning("Invalid max_turns (must be an int > 0), short-term memory fetch aborted")
+        if not isinstance(max_user_messages, int) or isinstance(max_user_messages, bool) or max_user_messages <= 0:
+            self.logger.warning("Invalid max_user_messages (must be an int > 0), conversation history fetch aborted")
             return []
+
         try:
-            last_k_turns_response: List[List[Dict[str, Any]]] = self.__memory_client.get_last_k_turns(
-                memory_id = self.memory_id,
-                actor_id = sender_id,
-                session_id = self._get_session_id(sender_id),
-                k = max_turns
-            )
+            # AgentCore lists newest events first. Read back to the oldest
+            # required user message, including any newer assistant-only events.
+            events = []
+            user_message_count = 0
+            next_token = None
+            while user_message_count < max_user_messages:
+                params = {
+                    "memoryId": self.memory_id,
+                    "actorId": sender_id,
+                    "sessionId": self._get_session_id(sender_id),
+                    "includePayloads": True,
+                    "maxResults": 100
+                }
+                if next_token:
+                    params["nextToken"] = next_token
+
+                response = self.__memory_client.gmdp_client.list_events(**params)
+                for event in response.get("events", []):
+                    events.append(event)
+                    for item in event.get("payload", []):
+                        message = item.get("conversational", {})
+                        text = message.get("content", {}).get("text")
+                        if message.get("role") == "USER" and isinstance(text, str) and text.strip():
+                            user_message_count += 1
+                    if user_message_count >= max_user_messages:
+                        break
+
+                next_token = response.get("nextToken")
+                if not next_token:
+                    break
+
+            if len(events) == 0:
+                self.logger.info("Conversation history fetch returned empty results list")
+                return []
+
+            # Reverse event order only; paired payloads already have user-first order.
+            event_messages = [
+                [item["conversational"] for item in event.get("payload", []) if "conversational" in item]
+                for event in events
+            ]
+            messages = self._to_strands_messages(event_messages)
+
+            # One event can contain several user messages; keep at most max_user_messages.
+            user_indices = [i for i, message in enumerate(messages) if message["role"] == "user"]
+            if user_indices:
+                messages = messages[user_indices[-max_user_messages]:]
+
+            if len(messages) == 0:
+                self.logger.warning("Conversation history fetch response contained no usable messages")
+            return messages
         except Exception as e:
-            self.logger.exception(f"{type(e).__name__}: Failed to retrieve fetch short-term memories.")
+            self.logger.exception(f"{type(e).__name__}: Failed to fetch conversation history")
             return []
-
-        if not isinstance(last_k_turns_response, list):
-            self.logger.error(f"Invalid short-term memory fetch response format, expected list, got {type(last_k_turns_response)}")
-            return []
-
-        if len(last_k_turns_response) == 0:
-            self.logger.info("Short-term memory fetch returned empty results list")
-            return []
-
-        last_k_turns = self._to_strands_messages(last_k_turns_response)
-
-        if len(last_k_turns) == 0:
-            self.logger.warning("Short-term memory fetch response contained no nonempty convo turns")
-            return []
-
-        return last_k_turns
 
 
     def add_memory_event(
         self,
-        user_query: TelegramMessageAgentInput,
-        agent_response: TelegramMessageAgentResponse
+        sender_id: str,
+        text: str,
+        role: str
     ) -> None:
         """
-        if event_timestamp is None:
-                event_timestamp = datetime.utcnow()
+        Persist one conversation message independently of the other role.
+        Save USER messages before generation and ASSISTANT messages only after
+        Telegram confirms delivery. Long-term extraction happens asynchronously.
 
-            params = {
-                "memoryId": memory_id,
-                "actorId": actor_id,
-                "sessionId": session_id,
-                "eventTimestamp": event_timestamp,
-                "payload": payload,
-                "clientToken": str(uuid.uuid4()),
-            }
-            response = memory_client.create_event(**params)
+        Args:
+            sender_id: Validated Telegram sender/chat ID for the memory actor.
+            text: User input or the actual assistant text delivered to Telegram.
+            role: USER or ASSISTANT.
 
-            event = response["event"]
-            logger.info("Created event: %s", event["eventId"])
+        Raises:
+            ValueError: The sender, text, or role is invalid.
+            Exception: Memory write errors are logged and propagated to the caller.
         """
-        # Build memory payload
-        messages = [
-            (user_query.text, 'USER'),
-            (agent_response.text, 'ASSISTANT')
-        ]
+        if not isinstance(sender_id, str) or not sender_id:
+            raise ValueError("Invalid sender_id, memory event creation aborted")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Invalid text, memory event creation aborted")
+        if role not in {"USER", "ASSISTANT"}:
+            raise ValueError("Invalid role, expected USER or ASSISTANT")
+
         try:
             self.__memory_client.create_event(
                 memory_id = self.memory_id,
-                actor_id = str(user_query.sender_id),
-                session_id = self._get_session_id(user_query.sender_id),
-                messages = messages
+                actor_id = sender_id,
+                session_id = self._get_session_id(sender_id),
+                messages = [(text, role)]
             )
+            self.logger.info(f"Persisted {role} message to conversation memory")
         except Exception as e:
-            self.logger.exception(f"{type(e).__name__}: Failed to create agent memory event")
+            self.logger.exception(f"{type(e).__name__}: Failed to create {role} memory event")
+            raise
 
 
     def _get_session_id(self, sender_id: str):
@@ -210,16 +213,21 @@ class MemoryManagementService:
 
     def _to_strands_messages(
         self,
-        turns: List[List[Dict[str, Any]]]
+        event_messages: List[List[Dict[str, Any]]]
     ) -> List[Dict[str, Any]]:
+        """
+        Convert newest-first event payloads to chronological Strands messages.
+        Preserve payload order within each event so older paired messages remain
+        user-first, while separately stored messages follow event chronology.
+        """
         messages: List[Dict[str, Any]] = []
 
-        # AgentCore returns the latest turn first; Strands expects chronological history (reverse
-        for turn in reversed(turns):
-            if not isinstance(turn, list):
+        # AgentCore returns the latest event first; Strands expects chronological history.
+        for payload_messages in reversed(event_messages):
+            if not isinstance(payload_messages, list):
                 continue
 
-            for item in turn:
+            for item in payload_messages:
                 if not isinstance(item, dict):
                     continue
 
@@ -230,7 +238,7 @@ class MemoryManagementService:
 
                 text = content.get("text", "")
                 role = role.lower()
-                if role not in {"user", "assistant"} or not isinstance(text, str) or not text:
+                if role not in {"user", "assistant"} or not isinstance(text, str) or not text.strip():
                     continue
 
                 messages.append({

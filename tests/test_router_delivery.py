@@ -29,11 +29,15 @@ def test_skipped_tool_sends_visible_reply_to_current_chat():
 def test_existing_delivery_attempt_is_never_duplicated(accepted):
     client = Mock()
     messages = [
-        {"content": [{"toolUse": {"name": TELEGRAM_TOOL, "toolUseId": "send-1"}}]},
+        {"content": [{"toolUse": {
+            "name": TELEGRAM_TOOL,
+            "toolUseId": "send-1",
+            "input": {"text": "Actual acknowledgement", "sender_id": 123}
+        }}]},
         {"content": [{"toolResult": {"toolUseId": "send-1", "status": "success", "content": [{"json": {"ok": accepted}}]}}]},
     ]
     if accepted:
-        assert ensure_telegram_delivery({"content": [{"text": "Done"}]}, messages, client, "123") == "Done"
+        assert ensure_telegram_delivery({"content": [{"text": "Done"}]}, messages, client, "123") == "Actual acknowledgement"
     else:
         with pytest.raises(RuntimeError, match="not confirmed"):
             ensure_telegram_delivery({"content": [{"text": "Done"}]}, messages, client, "123")
@@ -130,3 +134,44 @@ def test_tool_call_exception_propagates_without_retry():
         ensure_telegram_delivery({"content": [{"text": "Hello"}]}, [], client, "123")
 
     client.call_tool_sync.assert_called_once()
+
+
+def test_only_successful_deliveries_are_returned_in_call_order():
+    client = Mock()
+    messages = []
+    for tool_id, text, accepted in [("1", "First", True), ("2", "Failed", False), ("3", "Last", True)]:
+        messages.extend([
+            {"content": [{"toolUse": {
+                "name": TELEGRAM_TOOL,
+                "toolUseId": tool_id,
+                "input": {"text": text, "sender_id": 123}
+            }}]},
+            {"content": [{"toolResult": {
+                "toolUseId": tool_id,
+                "content": [{"json": {"ok": accepted}}]
+            }}]}
+        ])
+
+    assert ensure_telegram_delivery({"content": []}, messages, client, "123") == "First\nLast"
+    client.call_tool_sync.assert_not_called()
+
+
+@pytest.mark.parametrize("arguments", [
+    {"text": "Hello", "sender_id": 999},
+    {"text": "", "sender_id": 123}
+])
+def test_wrong_chat_or_missing_tool_text_is_not_stored_as_a_reply(arguments):
+    client = Mock()
+    messages = [
+        {"content": [{"toolUse": {
+            "name": TELEGRAM_TOOL, "toolUseId": "send-1", "input": arguments
+        }}]},
+        {"content": [{"toolResult": {
+            "toolUseId": "send-1", "content": [{"json": {"ok": True}}]
+        }}]}
+    ]
+
+    with pytest.raises(RuntimeError):
+        ensure_telegram_delivery({"content": [{"text": "Done"}]}, messages, client, "123")
+
+    client.call_tool_sync.assert_not_called()

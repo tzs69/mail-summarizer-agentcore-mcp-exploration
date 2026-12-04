@@ -1,7 +1,7 @@
 import os
 import json
 import logging
-from typing import Dict, List
+from typing import Dict
 from bedrock_agentcore import BedrockAgentCoreApp
 from strands import Agent
 from strands.agent import AgentResult
@@ -25,7 +25,8 @@ _SRC_CODE_SHA = os.environ.get("_CODE_SHA") # For update triggering in terraform
 AGENT_RUNTIME_MODEL_ID = os.environ.get("AGENT_RUNTIME_MODEL_ID")
 AGENT_MEMORY_ID = os.environ.get("AGENT_MEMORY_ID")
 AGENT_MEMORY_REGION = os.environ.get("AGENT_MEMORY_REGION", "us-east-1")
-MAX_SHORT_TERM_MEMORY_TURNS = 10
+# Load this many previous user messages, including their following replies.
+MAX_HISTORY_USER_MESSAGES = 10
 
 AGENTCORE_GATEWAY_URL = os.environ.get("AGENTCORE_GATEWAY_URL") + "/mcp"
 AGENTCORE_GATEWAY_REGION = os.environ.get("AGENTCORE_GATEWAY_REGION")
@@ -81,12 +82,20 @@ def invoke(payload):
     system_prompt_formatted = SYSTEM_PROMPT.format(telegram_sender_id=user_message.sender_id)
 
     try:
-        short_term_messages = memory.fetch_short_term_memories(
+        conversation_history = memory.fetch_conversation_history(
             sender_id=str(user_message.sender_id),
-            max_turns=MAX_SHORT_TERM_MEMORY_TURNS
+            max_user_messages=MAX_HISTORY_USER_MESSAGES
         )
-        logger.info(f"Loaded {len(short_term_messages)} short-term memory messages")
-        history_length = len(short_term_messages)
+        logger.info(f"Loaded {len(conversation_history)} conversation history messages")
+        history_length = len(conversation_history)
+
+        # Preserve the input before generation or Telegram delivery can fail.
+        # Load history first so this message is not supplied to the agent twice.
+        memory.add_memory_event(
+            sender_id=user_message.sender_id,
+            text=user_message.text,
+            role="USER"
+        )
 
         long_term_memory_tool = create_long_term_memory_tool(
             memory=memory,
@@ -100,7 +109,7 @@ def invoke(payload):
             request_agent = Agent(
                 model=model,
                 system_prompt=system_prompt_formatted,
-                messages=short_term_messages,
+                messages=conversation_history,
                 tools=[
                     long_term_memory_tool,
                     *router_agent_tools,
@@ -115,6 +124,14 @@ def invoke(payload):
             )
             logger.info("Telegram delivery confirmed for current request")
 
+        # A tool-only reply can have empty final content. Store the actual
+        # delivered text instead of requiring another final assistant message.
+        memory.add_memory_event(
+            sender_id=user_message.sender_id,
+            text=delivered_text,
+            role="ASSISTANT"
+        )
+
     except Exception as e:
         return _raise_error_message_generic(
             error=e,
@@ -126,38 +143,15 @@ def invoke(payload):
     debug_payload = response.to_dict()
     logger.info(f"Raw agent response:\n{json.dumps(debug_payload)}")
     
-    # Parse agent response to obtain message string
-    agent_message_content_wrapper = response.message.get("content", [])
-    error_response = _agent_response_fails_validation(agent_message_content_wrapper)
-    if error_response and isinstance(error_response, TelegramMessageAgentResponse):
-        return error_response.model_dump()
-
-    agent_message_content = delivered_text
-    error_response = _agent_response_fails_validation(agent_message_content)
-    if error_response and isinstance(error_response, TelegramMessageAgentResponse):
-        return error_response.model_dump()
-    
     agent_response = TelegramMessageAgentResponse(
-        text = agent_message_content
+        text = delivered_text
     )
-
-    memory.add_memory_event(user_query=user_message, agent_response=agent_response)
 
     return agent_response.model_dump()
 
 
 if __name__ == "__main__":
     app.run()
-
-
-def _agent_response_fails_validation(response: List | Dict) -> TelegramMessageAgentResponse | None:
-    if len(response) == 0:
-        response_validation_error_message = "Agent runtime returned an empty response."
-        logger.error(response_validation_error_message)
-        return TelegramMessageAgentResponse(
-            text = response_validation_error_message
-        )
-    return None
 
 
 def _raise_error_message_generic(
